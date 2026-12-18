@@ -1,6 +1,6 @@
 module XAMAuxDataTests
 
-using XAMAuxData: XAMAuxData, SAM, BAM, AuxTag, Hex, Errors, try_auxtag, try_get, is_well_formed
+using XAMAuxData: XAMAuxData, SAM, BAM, AuxTag, Hex, Errors, try_auxtag, try_get, try_copy!, is_well_formed
 using Test
 using MemoryViews: MemoryView
 using FormatSpecimens
@@ -1290,6 +1290,8 @@ end
         (SAM.Auxiliary("AB:i:1\tCD:i:4294967296"), Errors.InvalidInt), # out of range
         (BAM.Auxiliary("ABC\x01CDA\n"), Errors.InvalidChar), # invalid value
         (BAM.Auxiliary("ABC\x01CDq\x01"), Errors.InvalidTypeTag), # malformed
+        (SAM.Auxiliary("AB:i:1\tCD:i:2\tAB:i:3"), Errors.DuplicateKey),
+        (BAM.Auxiliary("ABC\x01CDC\x02ABC\x03"), Errors.DuplicateKey),
     ]
     for (src, err) in bad_sources
         T = src isa SAM.Auxiliary ? BAM.Auxiliary : SAM.Auxiliary
@@ -1305,7 +1307,60 @@ end
             e isa XAMAuxData.AuxException && e.error == err
         end
         @test v == old
+        @test try_copy!(dst, src) === err
+        @test v == old
     end
+end
+
+@testset "try_copy!" begin
+    sam = "AA:A:k\tAB:i:-5\tAC:i:4294967295\tAD:f:1.5\tAE:Z:a b\tAF:H:01AF\tAG:B:s,-1,2\tAH:B:f,1.5\tAI:Z:"
+    bam = BAM.Auxiliary(UInt8[], 1)
+    @test try_copy!(bam, SAM.Auxiliary(sam)) === bam
+    @test isvalid(bam)
+    @test bam == SAM.Auxiliary(sam)
+    @test bam["AF"] isa Hex
+    @test bam["AG"] isa AbstractVector{Int16}
+
+    # Round trip, replacing existing content
+    dst = SAM.Auxiliary(collect(codeunits("prefixXX:i:1")), 7)
+    @test try_copy!(dst, bam) === dst
+    @test String(copy(dst.x)) == "prefix" * sam
+
+    # All BAM integer types can be converted
+    for T in keys(INT_TYPE_TO_CHAR), x in (typemin(T), typemax(T))
+        src = BAM.Auxiliary(UInt8[], 1)
+        src["AB"] = x
+        @test try_copy!(SAM.Auxiliary(UInt8[], 1), src)["AB"] === Int64(x)
+    end
+
+    # Source and destination backed by the same vector
+    for f! in (copy!, try_copy!), extra_capacity in (0, 1000)
+        v = collect(codeunits("prefix" * sam))
+        sizehint!(v, length(v) + extra_capacity)
+        bam2 = f!(BAM.Auxiliary(v, 7), SAM.Auxiliary(v, 7))
+        @test String(v[1:6]) == "prefix"
+        @test MemoryView(bam2) == MemoryView(bam)
+        f!(SAM.Auxiliary(v, 7), bam2)
+        @test v == codeunits("prefix" * sam)
+    end
+
+    v = collect(codeunits("AB:i:1\tCD:i:x"))
+    @test try_copy!(BAM.Auxiliary(v, 1), SAM.Auxiliary(v, 1)) === Errors.InvalidInt
+    @test v == codeunits("AB:i:1\tCD:i:x")
+
+    # Duplicate keys are copied if not checked for
+    for f! in (copy!, try_copy!)
+        dst = f!(BAM.Auxiliary(UInt8[], 1), SAM.Auxiliary("AB:A:x\tAB:A:y"); check_duplicates = false)
+        @test MemoryView(dst) == codeunits("ABAxABAy")
+        dst = f!(SAM.Auxiliary(UInt8[], 1), dst; check_duplicates = false)
+        @test MemoryView(dst) == codeunits("AB:A:x\tAB:A:y")
+    end
+
+    # Misuse throws instead of returning an error
+    v = zeros(UInt8, 10)
+    dst = BAM.Auxiliary(v, 11)
+    resize!(v, 5)
+    @test_throws ErrorException try_copy!(dst, SAM.Auxiliary("AB:i:1"))
 end
 
 Aqua.test_all(XAMAuxData; ambiguities = false)

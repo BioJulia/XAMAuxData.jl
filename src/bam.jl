@@ -5,7 +5,7 @@ import ..AUX_NUMBER_TYPES, ..AUX_INTEGER_TYPES, ..try_auxtag, ..Error, ..Errors
 import ..is_printable, ..load_hex, ..iter_encodings, ..AbstractEncodedIterator
 import ..is_printable_char, ..as_bam_aux_value, ..get_type_tag, ..hexencode!, ..AuxException
 import ..striptype, ..validate_hex, ..is_well_formed, ..load_encoded, ..setindex_nonexisting!
-import ..unalias_value, ..all_encodings, ..check_not_shrunk
+import ..unalias_value, ..all_encodings, ..check_not_shrunk, ..append_converted!
 
 public Auxiliary, AuxTag, Error, Errors
 
@@ -348,7 +348,11 @@ end
 function setindex_nonexisting!(aux::MutableAuxiliary, val, k)
     check_not_shrunk(aux)
     key = convert(AuxTag, k)
-    bam_val = unalias_value(aux.x, as_bam_aux_value(val))
+    return append_converted!(aux, unalias_value(aux.x, as_bam_aux_value(val)), key)
+end
+
+# `bam_val` must already have been converted with `as_bam_aux_value`
+function append_converted!(aux::MutableAuxiliary, bam_val, key::AuxTag)
     n_bytes_needed = bytes_needed(bam_val)
     data = aux.x
     old_len = length(data)

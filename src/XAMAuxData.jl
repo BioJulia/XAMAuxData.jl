@@ -3,7 +3,7 @@ module XAMAuxData
 using MemoryViews: MemoryViews, MemoryView, MutableMemoryView, ImmutableMemoryView, RefVector
 using StringViews: StringView
 
-export Hex, AuxTag, try_auxtag, try_get, SAM, BAM, is_well_formed, setindex_nonexisting!
+export Hex, AuxTag, try_auxtag, try_get, try_copy!, SAM, BAM, is_well_formed, setindex_nonexisting!
 public Errors, Error, AuxException
 
 # These are the numerical types supported by the BAM format, and by SAM arrays.
@@ -287,6 +287,11 @@ julia> setindex_nonexisting!(v, 'k', "BA")
 """
 function setindex_nonexisting! end
 
+# Append a field, without checking if `key` is already present.
+# The value must already have been validated and converted to a type which the format of
+# `aux` can store, and must not be overwritten when resizing the data of `aux`.
+function append_converted! end
+
 is_printable_char(x::UInt8) = in(x, UInt8('!'):UInt8('~'))
 is_printable_char(c::Char) = '!' ≤ c ≤ '~'
 
@@ -319,6 +324,9 @@ module Errors
         InvalidString
         InvalidArray
         InvalidHex
+
+        # Only emitted when copying between SAM and BAM
+        DuplicateKey
     end
 
 end # module errors
@@ -353,6 +361,8 @@ If the auxiliary is *malformed*, most functions throw one of these errors wrappe
 * `NoNullByte` (BAM only): A `Z` or `H` value is not null-terminated
 * `InvalidTypeTag` (BAM): A value with an unknown type tag
 * `InvalidArrayEltype` (BAM): A `B` value with an unknown element type
+* `DuplicateKey`: A key occurs more than once. Only [`try_copy!`](@ref), and `copy!` between
+  SAM and BAM, emit this error
 
 In BAM, unknown type tags make the auxiliary malformed, because the length of the
 value cannot be determined.
@@ -413,6 +423,8 @@ function Base.showerror(io::IO, error::AuxException)
         "Invalid array value. Not enough bytes available, or could not parse data to array element type."
     elseif inner == Errors.InvalidHex
         "Auxiliary Hex (type 'H') contains data not parsable as hexadecimal bytes."
+    elseif inner == Errors.DuplicateKey
+        "Key occurs more than once in auxiliary."
     else
         @assert false # unreachable
     end
@@ -693,41 +705,129 @@ Base.eltype(::Type{<:AbstractAuxiliary}) = Pair{AuxTag, Any}
 include("bam.jl")
 include("sam.jl")
 
+# These convert valid values loaded from one format to the values expected by
+# `append_converted!` of the other format.
+
 # SAM integers are loaded as `Int64`, which cannot be written to BAM
 sam_to_bam_value(x) = x
 
-function sam_to_bam_value(x::Int64)::Union{Int32, UInt32}
+function sam_to_bam_value(x::Int64)::Union{Int32, UInt32, Error}
     typemin(Int32) ≤ x ≤ typemax(Int32) && return x % Int32
     0 ≤ x ≤ typemax(UInt32) && return x % UInt32
-    throw(AuxException(Errors.InvalidInt))
+    return Errors.InvalidInt
 end
 
-function Base.copy!(dst::BAM.MutableAuxiliary, src::SAM.Auxiliary)
-    return copy_converted!(sam_to_bam_value, dst, src)
+# All SAM integers are written as `Int64`
+bam_to_sam_value(x) = x
+bam_to_sam_value(x::AUX_INTEGER_TYPES) = Int64(x)
+
+"""
+    try_copy!(
+        dst::BAM.MutableAuxiliary, src::SAM.Auxiliary; check_duplicates::Bool = true
+    )::Union{BAM.MutableAuxiliary, Error}
+    try_copy!(
+        dst::SAM.MutableAuxiliary, src::BAM.Auxiliary; check_duplicates::Bool = true
+    )::Union{SAM.MutableAuxiliary, Error}
+
+Replace the content of `dst` with the content of `src`, converted to the format of `dst`,
+and return `dst`.
+If `src` is malformed or contains an invalid value, return an [`XAMAuxData.Error`](@ref)
+and leave `dst` unchanged. `copy!` does the same, but throws the error wrapped in an
+[`AuxException`](@ref) instead of returning it.
+
+SAM integers are stored in BAM as `Int32` if possible, and otherwise as `UInt32`.
+SAM integers outside `[-2^31, 2^32)` cannot be stored in BAM, and cause `InvalidInt` to be
+returned, even though they are valid when loaded from a `SAM.Auxiliary`.
+
+If `src` contains duplicate keys, it is malformed, and `DuplicateKey` is returned.
+If `check_duplicates` is `false`, duplicate keys are not checked for, and are copied to `dst`.
+
+`dst` and `src` may alias, in which case `src` is invalidated if the copy succeeds.
+
+# Examples
+```jldoctest
+julia> dst = BAM.Auxiliary(UInt8[], 1);
+
+julia> try_copy!(dst, SAM.Auxiliary("AB:i:5\tCD:Z:abc")) === dst
+true
+
+julia> dst["AB"]
+5
+
+julia> try_copy!(dst, SAM.Auxiliary("AB:i:4294967296")) # too large for BAM
+InvalidInt::Error = 7
+
+julia> dst["CD"] # dst is unchanged
+"abc"
+```
+
+See also: [`try_get`](@ref)
+"""
+function try_copy!(
+        dst::BAM.MutableAuxiliary, src::SAM.Auxiliary; check_duplicates::Bool = true
+    )
+    return try_copy_converted!(sam_to_bam_value, dst, src, check_duplicates)
 end
 
-function Base.copy!(dst::SAM.MutableAuxiliary, src::BAM.Auxiliary)
-    return copy_converted!(identity, dst, src)
+function try_copy!(
+        dst::SAM.MutableAuxiliary, src::BAM.Auxiliary; check_duplicates::Bool = true
+    )
+    return try_copy_converted!(bam_to_sam_value, dst, src, check_duplicates)
 end
 
-# Replace the content of `dst` with the content of `src`, converting values with `f`.
-# To leave `dst` unchanged if an exception is thrown, we append the new fields
+function Base.copy!(
+        dst::BAM.MutableAuxiliary, src::SAM.Auxiliary; check_duplicates::Bool = true
+    )
+    return copy_or_throw!(dst, src, check_duplicates)
+end
+
+function Base.copy!(
+        dst::SAM.MutableAuxiliary, src::BAM.Auxiliary; check_duplicates::Bool = true
+    )
+    return copy_or_throw!(dst, src, check_duplicates)
+end
+
+function copy_or_throw!(
+        dst::AbstractAuxiliary{Vector{UInt8}}, src::AbstractAuxiliary, check_duplicates::Bool
+    )
+    res = try_copy!(dst, src; check_duplicates)
+    res isa Error && throw(AuxException(res))
+    return res
+end
+
+# Replace the content of `dst` with the content of `src`, converting values with `f`,
+# which may return an `Error`.
+# To leave `dst` unchanged if an error is returned, we append the new fields
 # after the existing ones, and only remove the existing ones when all new fields
 # have been written.
-function copy_converted!(f, dst::AbstractAuxiliary{Vector{UInt8}}, src::AbstractAuxiliary)
+function try_copy_converted!(
+        f, dst::T, src::AbstractAuxiliary, check_duplicates::Bool
+    )::Union{T, Error} where {T <: AbstractAuxiliary{Vector{UInt8}}}
     check_not_shrunk(dst)
     data = dst.x
     oldlen = length(data)
-    try
-        for (auxtag, v) in src
-            v isa Error && throw(AuxException(v))
-            setindex_nonexisting!(dst, f(v), auxtag)
+    had_fields = !isempty(dst)
+    # `src` may be backed by the same vector as `dst`. Use a view of its current content,
+    # such that the fields appended to `dst` do not become part of `src`.
+    # Appending never overwrites the viewed content.
+    src_view = striptype(typeof(src))(ImmutableMemoryView(src))
+    # See comments in `all_encodings`
+    bitset = RefVector{UInt64}(undef, N_TAG_BITSET_WORDS)
+    check_duplicates && zero_tag_bitset!(bitset)
+    for encoding in iter_encodings(src_view)
+        value = encoding isa Error ? encoding : load_encoded(src_view, encoding)
+        converted = value isa Error ? value : f(value)
+        if converted isa Error
+            resize!(data, oldlen)
+            return converted
         end
-    catch
-        resize!(data, oldlen)
-        rethrow()
+        if check_duplicates && !add_to_tag_bitset!(bitset, first(encoding))
+            resize!(data, oldlen)
+            return Errors.DuplicateKey
+        end
+        append_converted!(dst, converted, first(encoding))
     end
-    if oldlen >= dst.start
+    if had_fields
         # In SAM, a tab separates the existing and the new fields
         has_tab = dst isa SAM.MutableAuxiliary && length(data) > oldlen
         deleteat!(data, dst.start:(oldlen + has_tab))
