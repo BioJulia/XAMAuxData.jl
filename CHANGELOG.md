@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.2.1
+### Added
+- `try_copy!(dst, src)`, which copies between SAM and BAM like `copy!`, but returns an
+  `Error` instead of throwing if `src` is malformed or contains invalid values.
+- `Errors.DuplicateKey`, emitted when copying an auxiliary with duplicate keys between SAM
+  and BAM.
+
+### Changed
+- `copy!` between SAM and BAM throws an `AuxException` if the source contains duplicate keys,
+  instead of copying them. Pass `check_duplicates = false` to skip this check.
+
 ## v0.2.0
 ### Added
 - `try_get(aux, key)`, which returns the value of `key`, `nothing` if the key is absent,

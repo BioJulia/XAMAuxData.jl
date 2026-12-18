@@ -245,8 +245,8 @@ and `Bool`, must be converted to one of these types before being written:
 | `UInt32`   | `I`      | `UInt32`       |
 | `Int32`    | `i`      | `Int32`        |
 
-When converting from SAM to BAM using `copy!`, SAM integers are stored as `Int32`
-if possible, and otherwise as `UInt32`.
+When converting from SAM to BAM using `copy!` or [`try_copy!`](@ref), SAM integers
+are stored as `Int32` if possible, and otherwise as `UInt32`.
 
 #### BAM Arrays
 Whereas reading a SAM array (type `B`) will result in a `Memory`, BAM arrays only promise
